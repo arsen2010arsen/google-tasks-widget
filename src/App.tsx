@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { Task, TaskList, SyncStatus } from "./types";
-import { tasksService } from "./services/googleTasks";
+import { tasksService, parseDueDate } from "./services/googleTasks";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   RefreshCw,
@@ -412,10 +412,7 @@ export function App() {
   const handleOpenDatePicker = () => {
     if (!isDatePickerOpen) {
       if (selectedDue) {
-        const d = new Date(selectedDue);
-        setTempDate(
-          `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
-        );
+        setTempDate(selectedDue.slice(0, 10));
         setTempTime(selectedDueTime || "");
       } else {
         setTempDate(getTodayStr());
@@ -430,17 +427,8 @@ export function App() {
       setSelectedDue(null);
       setSelectedDueTime(null);
     } else {
-      const [y, mon, d] = tempDate.split("-").map(Number);
-      if (tempTime) {
-        const [h, m] = tempTime.split(":").map(Number);
-        const dt = new Date(y, mon - 1, d, h, m, 0);
-        setSelectedDue(dt.toISOString());
-        setSelectedDueTime(tempTime);
-      } else {
-        const dt = new Date(y, mon - 1, d, 23, 59, 59);
-        setSelectedDue(dt.toISOString());
-        setSelectedDueTime(null);
-      }
+      setSelectedDue(`${tempDate}T00:00:00.000Z`);
+      setSelectedDueTime(tempTime || null);
     }
     setIsDatePickerOpen(false);
   };
@@ -455,7 +443,7 @@ export function App() {
 
   const formatDueDate = (dueStr?: string, dueTime?: string) => {
     if (!dueStr) return "";
-    const d = new Date(dueStr);
+    const d = parseDueDate(dueStr);
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const taskDate = new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -475,7 +463,7 @@ export function App() {
 
   const isPastDue = (dueStr?: string, dueTime?: string) => {
     if (!dueStr) return false;
-    const d = new Date(dueStr);
+    const d = parseDueDate(dueStr);
     const now = new Date();
 
     if (dueTime) {

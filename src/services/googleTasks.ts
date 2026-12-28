@@ -3,7 +3,9 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { Task, TaskList, AppConfig, SyncStatus } from "../types";
 
 const CONFIG_KEY = "g_tasks_widget_config";
-const TASKS_STORAGE_KEY = "g_tasks_mock_tasks";
+const TASKS_STORAGE_KEY = "g_tasks_mock_tasks"; // demo mode
+const DEFAULT_CACHE_KEY = "g_tasks_cache_default"; // real @default list
+const CACHE_SPLIT_KEY = "g_tasks_cache_split";
 const TASK_LISTS_STORAGE_KEY = "g_tasks_lists";
 const PENDING_QUEUE_KEY = "g_tasks_pending_queue";
 const STARRED_TASKS_KEY = "g_tasks_starred_ids";
@@ -35,13 +37,26 @@ const DEFAULT_CONFIG: AppConfig = {
   isPositionLocked: false,
 };
 
+// Google Tasks keeps only the calendar date of `due`, written as midnight UTC.
+// Build and read it from the date digits so the time zone cannot shift the day.
+export function toDueDate(date: Date): string {
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${date.getFullYear()}-${month}-${day}T00:00:00.000Z`;
+}
+
+export function parseDueDate(due: string): Date {
+  const [year, month, day] = due.slice(0, 10).split("-").map(Number);
+  return new Date(year, month - 1, day);
+}
+
 const DEFAULT_MOCK_TASKS: Task[] = [
   {
     id: "task-1",
     title: "Підготувати звіт для команди",
     notes: "Зібрати метрики за тиждень",
     status: "needsAction",
-    due: new Date().toISOString(),
+    due: toDueDate(new Date()),
     listId: "@default",
     updated: new Date().toISOString(),
     starred: true,
@@ -51,7 +66,7 @@ const DEFAULT_MOCK_TASKS: Task[] = [
     title: "Налаштувати Google Tasks API ключ",
     notes: "Створити OAuth 2.0 Client ID у Google Cloud Console",
     status: "needsAction",
-    due: new Date(Date.now() + 86400000).toISOString(),
+    due: toDueDate(new Date(Date.now() + 86400000)),
     listId: "@default",
     updated: new Date().toISOString(),
     starred: true,
@@ -80,6 +95,8 @@ export class GoogleTasksService {
   private config: AppConfig;
   private syncStatus: SyncStatus = { state: "ok", error: null };
   private refreshPromise: Promise<boolean> | null = null;
+  private flushPromise: Promise<void> | null = null;
+  private migratedIds = new Map<string, string>();
 
   constructor() {
     this.config = this.loadConfig();
@@ -119,16 +136,40 @@ export class GoogleTasksService {
     }
   }
 
+  private isDemoMode(): boolean {
+    return this.config.useMockData || !this.config.accessToken;
+  }
+
   private initMockStorage() {
+    this.splitDemoAndRealCache();
     if (!localStorage.getItem(TASKS_STORAGE_KEY)) {
       localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(DEFAULT_MOCK_TASKS));
     }
   }
 
+  // Older versions kept demo tasks and the real @default cache under one key.
+  // Move the real tasks out once; demo and offline IDs look like "task-123".
+  private splitDemoAndRealCache() {
+    if (localStorage.getItem(CACHE_SPLIT_KEY)) return;
+    localStorage.setItem(CACHE_SPLIT_KEY, "1");
+
+    try {
+      const all: Task[] = JSON.parse(localStorage.getItem(TASKS_STORAGE_KEY) || "[]");
+      const real = all.filter((t) => !this.isDemoMode() || !/^task-\d+$/.test(t.id));
+      if (real.length === 0) return;
+
+      const demo = all.filter((t) => !real.includes(t));
+      localStorage.setItem(DEFAULT_CACHE_KEY, JSON.stringify(real));
+      localStorage.setItem(
+        TASKS_STORAGE_KEY,
+        JSON.stringify(demo.length > 0 ? demo : DEFAULT_MOCK_TASKS)
+      );
+    } catch {}
+  }
+
   private getTasksCacheKey(listId: string): string {
-    return !listId || listId === "@default"
-      ? TASKS_STORAGE_KEY
-      : `${TASKS_STORAGE_KEY}_${listId}`;
+    if (listId && listId !== "@default") return `${TASKS_STORAGE_KEY}_${listId}`;
+    return this.isDemoMode() ? TASKS_STORAGE_KEY : DEFAULT_CACHE_KEY;
   }
 
   private readCachedTasks(listId: string, fallbackToDefaultMock: boolean): Task[] {
@@ -139,7 +180,10 @@ export class GoogleTasksService {
         return JSON.parse(raw);
       } catch {}
     }
-    return fallbackToDefaultMock && listId === "@default" ? DEFAULT_MOCK_TASKS : [];
+    // Sample tasks belong to demo mode only, never to a connected account.
+    return fallbackToDefaultMock && listId === "@default" && this.isDemoMode()
+      ? DEFAULT_MOCK_TASKS
+      : [];
   }
 
   private writeCachedTasks(listId: string, tasks: Task[]) {
@@ -234,12 +278,29 @@ export class GoogleTasksService {
 
   private enqueueMutation(mutation: PendingMutation) {
     const q = this.getPendingQueue();
-    q.push(mutation);
+    // Two changes can land in the same millisecond, so the timestamp alone is not unique.
+    q.push({ ...mutation, id: `${mutation.id}-${Math.random().toString(36).slice(2, 8)}` });
     this.savePendingQueue(q);
+  }
+
+  private removePendingMutation(mutationId: string) {
+    const q = this.getPendingQueue();
+    const idx = q.findIndex((m) => m.id === mutationId);
+    if (idx !== -1) {
+      q.splice(idx, 1);
+      this.savePendingQueue(q);
+    }
+  }
+
+  // The UI may still hold a temporary ID after the task has been created on Google.
+  private resolveTaskId(taskId: string): string {
+    return this.migratedIds.get(taskId) ?? taskId;
   }
 
   private migrateTempTaskId(tempId: string, serverId: string, listId: string) {
     if (!tempId || !serverId || tempId === serverId) return;
+
+    this.migratedIds.set(tempId, serverId);
 
     // Migrate starred status
     const starred = this.getStarredIds();
@@ -279,16 +340,24 @@ export class GoogleTasksService {
     }
   }
 
-  public async flushPendingQueue(): Promise<void> {
-    if (this.config.useMockData || !this.config.accessToken) return;
+  public flushPendingQueue(): Promise<void> {
+    // One flush at a time: parallel runs would send the same create twice.
+    this.flushPromise ??= this.runFlush().finally(() => {
+      this.flushPromise = null;
+    });
+    return this.flushPromise;
+  }
 
-    const queue = this.getPendingQueue();
-    if (queue.length === 0) return;
+  private async runFlush(): Promise<void> {
+    if (this.isDemoMode()) return;
 
-    const remaining: PendingMutation[] = [];
+    const failed = new Set<string>();
+    let item: PendingMutation | undefined;
 
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i];
+    // Re-read the queue on every step: a synced create rewrites temporary IDs,
+    // and new changes can arrive while a request is in flight.
+    while ((item = this.getPendingQueue().find((m) => !failed.has(m.id)))) {
+      const taskId = this.resolveTaskId(item.payload.taskId);
       try {
         if (item.type === "create") {
           const listId = item.payload.listId || "@default";
@@ -303,36 +372,29 @@ export class GoogleTasksService {
           }
         } else if (item.type === "complete") {
           await this.setTaskStatusDirect(
-            item.payload.taskId,
+            taskId,
             item.payload.completed,
             item.payload.listId || "@default"
           );
         } else if (item.type === "delete") {
-          await this.deleteTaskDirect(
-            item.payload.taskId,
-            item.payload.listId || "@default"
-          );
+          await this.deleteTaskDirect(taskId, item.payload.listId || "@default");
         } else if (item.type === "update") {
           await this.updateTaskDirect(
-            item.payload.taskId,
+            taskId,
             item.payload.title,
             item.payload.due,
             item.payload.listId || "@default",
             item.payload.notes
           );
         }
+        this.removePendingMutation(item.id);
       } catch (err) {
         console.warn("Failed to flush pending mutation, keeping in queue", err);
-        if (err instanceof AuthExpiredError) {
-          // Preserve this and all subsequent mutations until user re-authenticates
-          remaining.push(...queue.slice(i));
-          break;
-        }
-        remaining.push(item);
+        // Everything stays queued until the user signs in again.
+        if (err instanceof AuthExpiredError) break;
+        failed.add(item.id);
       }
     }
-
-    this.savePendingQueue(remaining);
   }
 
   // --- 1-Click OAuth Exchange ---
@@ -448,6 +510,7 @@ export class GoogleTasksService {
   }
 
   public toggleTaskStarred(taskId: string): boolean {
+    taskId = this.resolveTaskId(taskId);
     const starred = this.getStarredIds();
     const isStarred = !starred.has(taskId);
     if (isStarred) {
@@ -554,7 +617,8 @@ export class GoogleTasksService {
       }));
 
       this.syncStatus = { state: "ok", error: null };
-      this.writeCachedTasks(listId, items);
+      // The user may have signed out while this request was in flight.
+      if (!this.isDemoMode()) this.writeCachedTasks(listId, items);
       return items;
     } catch (err) {
       console.warn("Failed fetching tasks from Google, using cached tasks", err);
@@ -577,6 +641,7 @@ export class GoogleTasksService {
     completed: boolean,
     listId: string = "@default"
   ): Promise<void> {
+    taskId = this.resolveTaskId(taskId);
     const status = completed ? "completed" : "needsAction";
 
     const cached = this.readCachedTasks(listId, false);
@@ -631,15 +696,7 @@ export class GoogleTasksService {
     starred: boolean = false,
     dueTime?: string
   ): Promise<Task> {
-    let formattedDue: string | undefined = undefined;
-    if (due) {
-      try {
-        const d = new Date(due);
-        formattedDue = d.toISOString().split("T")[0] + "T00:00:00.000Z";
-      } catch {
-        formattedDue = undefined;
-      }
-    }
+    const formattedDue = due ? `${due.slice(0, 10)}T00:00:00.000Z` : undefined;
 
     const tempId = `task-${Date.now()}`;
     const newTask: Task = {
@@ -716,6 +773,7 @@ export class GoogleTasksService {
     notes?: string,
     dueTime?: string
   ): Promise<void> {
+    taskId = this.resolveTaskId(taskId);
     if (dueTime !== undefined) {
       this.setTaskDueTime(taskId, dueTime || undefined);
     }
@@ -770,6 +828,7 @@ export class GoogleTasksService {
   }
 
   public async deleteTask(taskId: string, listId: string = "@default"): Promise<void> {
+    taskId = this.resolveTaskId(taskId);
     this.setTaskDueTime(taskId, undefined);
     const tasks = this.readCachedTasks(listId, false);
     const filtered = tasks.filter((t) => t.id !== taskId);
