@@ -11,6 +11,34 @@ use tauri_plugin_opener::OpenerExt;
 
 static OAUTH_CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// Alt, F10 and Alt+Space open the window's system menu. A frameless window draws no menu,
+/// yet the invisible menu loop captures input, so Win and Alt+Tab seem frozen until the
+/// widget is restarted. One Alt press while the widget has focus is enough; `set_focus` can
+/// also send one itself, because tao taps Alt to take the foreground.
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn block_keyboard_menu(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    _data: usize,
+) -> isize {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SC_KEYMENU, WM_NCDESTROY, WM_SYSCOMMAND};
+
+    // The low four bits of wParam are reserved by Windows.
+    if msg == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
+        return 0;
+    }
+    unsafe {
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(block_keyboard_menu), id);
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
 fn urlencoding_decode(s: &str) -> String {
     let mut bytes = Vec::new();
     let mut chars = s.chars().peekable();
@@ -398,6 +426,17 @@ pub fn run() {
             }
 
             if let Some(w) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = w.hwnd() {
+                    unsafe {
+                        windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                            hwnd.0 as _,
+                            Some(block_keyboard_menu),
+                            1,
+                            0,
+                        );
+                    }
+                }
                 let _ = w.unminimize();
                 let _ = w.show();
             }
